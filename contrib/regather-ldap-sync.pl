@@ -93,15 +93,14 @@ my $proj = $_opt{testmode}
 
 my $m;
 my $ldap = Net::LDAP->new( $_opt{host}, async => 1, debug => 0 )
-  || do { print "\n$@\n"; exit 1; };
+  || do { print "\nERROR Net::LDAP->new: $@\n"; exit 1; };
 
 try {
   $m = $ldap->
-    start_tls(verify     => 'require',
+    start_tls( # verify     => 'require',
 	      cafile     => $_opt{ca},
-	      checkcrl   => 0,
-	      sslversion => 'sslv23',);
-  logg (3, 'ERROR: Net::LDAP start_tls: ' . $m->error)
+	      checkcrl   => 0, );
+  logg (3, 'ERROR: Net::LDAP start_tls: ' . $m->error_desc)
     if $m->is_error;
 } catch {
   logg (3, "ERROR: Net::LDAP start_tls caught message: $_");
@@ -109,8 +108,8 @@ try {
 
 $m = $ldap->bind($_opt{user}, password => $_opt{password}, version => 3);
 if ( $m->is_error ) {
-  logg (3, sprintf("ldap bind code: %s; mesg: %s; txt: %s",
-		   $m->code, $m->error_name, $m->error_text));
+  logg (3, sprintf("ERROR: Net::LDAP->bind: code: %s; mesg: %s; desc: %s",
+		   $m->code, $m->error_name, $m->error_desc));
   exit 1;
 }
 
@@ -145,8 +144,8 @@ if ( $srch_proj->code == LDAP_SUCCESS ) {
       # ADD grayHostName TO ATTRIBUTE host VALUES        #
       ####################################################
       logg (5,
-	    sprintf("no `host' attr or value `%s', add it",
-		    $ENV{REGATHER_LDAP_OBJ_ATTR_grayHostName}));
+	    sprintf("%s doesn't have attribute host or attribute doesn't have value %s, add it.",
+		    $dn, $ENV{REGATHER_LDAP_OBJ_ATTR_grayHostName}));
 
       add_host($ldap, $dn, $ENV{REGATHER_LDAP_OBJ_ATTR_grayHostName});
 
@@ -158,7 +157,7 @@ if ( $srch_proj->code == LDAP_SUCCESS ) {
       # DELETE grayHostName TO ATTRIBUTE host VALUES     #
       ####################################################
       logg (5,
-	    sprintf("%s has %s, delete it",
+	    sprintf("%s has %s, delete it.",
 		    $dn, $ENV{REGATHER_LDAP_OBJ_ATTR_grayHostName}));
 
       del_host($ldap, $dn, $ENV{REGATHER_LDAP_OBJ_ATTR_grayHostName});
@@ -168,12 +167,11 @@ if ( $srch_proj->code == LDAP_SUCCESS ) {
       # DO NOTHING: ATTRIBUTE host CONTAINS grayHostName VALUE #
       ##########################################################
 
-      logg (5, sprintf("%s has %s, do nothing", $dn,
-		       $ENV{REGATHER_LDAP_OBJ_ATTR_grayHostName}));
+      logg (5, sprintf("%s has %s, do nothing",
+		       $dn, $ENV{REGATHER_LDAP_OBJ_ATTR_grayHostName}));
 
     } else {
-      logg (7, sprintf("ldap->compare returned: %s",
-		       np($cmp->code)));
+      logg (7, sprintf("ldap->compare returned: %s", $cmp->code));
     }
 
   } elsif ( $srch_hosts->code == LDAP_NO_SUCH_OBJECT ) {
@@ -181,8 +179,8 @@ if ( $srch_proj->code == LDAP_SUCCESS ) {
     # ou=HOSTS doesn't exist, create it with attr host=grayHostName #
     #################################################################
     logg (5,
-	  sprintf("there is no %s, add with host=%s",
-		  $dn, $ENV{REGATHER_LDAP_OBJ_ATTR_grayHostName}));
+	  sprintf("project %s doesn't have ou=hosts, add it with host=%s",
+		  $proj, $ENV{REGATHER_LDAP_OBJ_ATTR_grayHostName}));
 
     create_hosts($ldap, $proj);
   } else {
@@ -195,7 +193,7 @@ if ( $srch_proj->code == LDAP_SUCCESS ) {
   #    ou=MACHINES has attr grayAssociatedProject but      #
   #    there is no target ou=PROJECT yet, so, create it    #
   ##########################################################
-  logg (6, "\nproject `$proj' doesn't exist, so we need create it first\n\n");
+  logg (5, sprintf("project %s doesn't exist, create it. ", $proj));
 
   create_proj($ldap, $proj);
   create_hosts($ldap, $proj);
@@ -260,7 +258,8 @@ sub create_proj {
 		   cn => $proj,
 		  ];
   my $result = $ldap->add ( $proj_dn, attrs => [ @$proj_args ] );
-  logg (3, np($result->error)) if $result->is_error;
+  logg (3, sprintf(" ERROR in create_proj(): %s", $result->error_desc))
+    if $result->is_error;
 }
 
 sub create_hosts {
@@ -274,19 +273,22 @@ sub create_hosts {
      ou => 'hosts',
     ];
   my $result = $ldap->add ( $hosts_dn, attrs => [ @$hosts_args ] );
-  logg (3, np($result->error)) if $result->is_error;
+  logg (3, sprintf(" ERROR in create_hosts(): %s", $result->error_desc))
+    if $result->is_error;
 }
 
 sub add_host {
   my ($ldap, $dn, $host) = @_;
   my $result = $ldap->modify( $dn, add => { host => $host } );
-  logg (3, np($result->error)) if $result->is_error;
+  logg (3, sprintf(" ERROR in add_host(): %s", $result->error_desc))
+    if $result->is_error;
 }
 
 sub del_host {
   my ($ldap, $dn, $host) = @_;
   my $result = $ldap->modify( $dn, delete => { host => $host } );
-  logg (3, np($result->error)) if $result->is_error;
+  logg (3, sprintf(" ERROR in del_host(): %s", $result->error_desc))
+    if $result->is_error;
 }
 
 __END__
