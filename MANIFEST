@@ -21,3 +21,4 @@ Makefile.PL
 MANIFEST
 README.md
 regather
+t/reqold.t

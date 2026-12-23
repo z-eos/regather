@@ -109,8 +109,9 @@ sub ldap_sync_add_modify {
     $ENV{REGATHER_LDAP_OBJ_LDIF}          = $self->obj->ldif;
     $ENV{REGATHER_LDAP_SYNC_CONTROL_CODE} = $self->syncstate;
     $ENV{REGATHER_LDAP_SYNC_CONTROL_NAME} = SYNST->[$self->syncstate];
-    $ENV{"REGATHER_LDAP_OBJ_ATTR_" . $_}  = $self->obj->get_value($_)
-      foreach ($self->obj->attributes);
+    $ENV{REGATHER_LDAP_OBJ_LDIF} = $self->obj->ldif;
+    # $ENV{"REGATHER_LDAP_OBJ_ATTR_" . $_}  = $self->obj->get_value($_)
+    #   foreach ($self->obj->attributes);
 
     foreach $pp ( @{$self->cf->get('service', $self->service, 'post_process')} ) {
       $self->log->cc( pr => 'debug', fm => "%s:%s: dn: %s; LDAP sync event %s processing script: %s",

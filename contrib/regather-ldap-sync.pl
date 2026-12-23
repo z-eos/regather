@@ -7,7 +7,11 @@ use warnings;
 use diagnostics;
 
 use File::Basename;
-use Data::Printer;
+use Data::Printer {
+  caller_info => 1,
+    hash_max => 0,
+    array_max => 0,
+  };
 use Try::Tiny;
 use Getopt::Long qw(:config no_ignore_case gnu_getopt auto_version);
 use Pod::Usage   qw(pod2usage);
@@ -26,22 +30,31 @@ use Net::LDAP::Constant
       LDAP_SUCCESS
       LDAP_SYNC_ADD
       LDAP_SYNC_DELETE
-      LDAP_SYNC_MODIFY
-   );
+      LDAP_SYNC_MODIFY );
 
-our $VERSION = '0.3.2';
+use Sys::Syslog qw( LOG_EMERG
+		    LOG_ALERT
+		    LOG_CRIT
+		    LOG_ERR
+		    LOG_WARNING
+		    LOG_NOTICE
+		    LOG_INFO
+		    LOG_DEBUG);
+
+our $VERSION = '0.4.0';
 
 my %_opt =
   (
-   host     => '',
-   user     => '',
-   password => '',
-   ca       => '',
-   testmode => 0,
-   debug    => 3,
+   ca          => '',
+   debug       => 3,
    defaultproj => 'infra',
-   env      => {},
-   progname => fileparse($0),
+   dryrun      => 0,
+   env         => {},
+   host        => '',
+   password    => '',
+   progname    => fileparse($0),
+   testmode    => 0,
+   user        => '',
   );
 
 GetOptions(
@@ -50,23 +63,18 @@ GetOptions(
 	   'u|user=s'            => \$_opt{user},
 	   'p|password=s'        => \$_opt{password},
 	   'P|default-project=s' => \$_opt{defaultproj},
+	   'n|dry-run'           => \$_opt{dryrun},
 	   'e|env=s%'            => \$_opt{env},
 	   't|test-mode'         => \$_opt{testmode},
 	   'd|debug+'            => \$_opt{debug},
 	   'h'                   => sub { pod2usage(-exitval => 0,
 						    -verbose => 2);
 					  exit 0 },
-	  ) or pod2usage(-exitval => 1, -verbose => 1);
+	  ) || pod2usage(-exitval => 1, -verbose => 1);
 
-logg (0, "[DEBUG LEVEL: " . $_opt{debug} . "] ");
+logg (LOG_NOTICE, "[DEBUG LEVEL: " . $_opt{debug} . "] ");
 
-my @mandatory_opt =
-  qw(
-      ca
-      host
-      user
-      password
-   );
+my @mandatory_opt = qw( ca host user password );
 
 mandatory_checks ( \@mandatory_opt, \%_opt, 'option(s)' );
 
@@ -76,9 +84,7 @@ mandatory_checks ( \@mandatory_opt, \%_opt, 'option(s)' );
 my @mandatory_env =
   qw(
       REGATHER_LDAP_SYNC_CONTROL_NAME
-      REGATHER_LDAP_OBJ_ATTR_grayHostName
-      REGATHER_LDAP_OBJ_ATTR_cn
-      REGATHER_LDAP_OBJ_ATTR_grayAssociatedProject
+      REGATHER_LDAP_OBJ_LDIF
    );
 
 mandatory_checks ( \@mandatory_env, \%ENV, 'environment variable(s)' );
@@ -87,9 +93,19 @@ $ENV{REGATHER_LDAP_SYNC_CONTROL_CODE} =
   const_val_from_name($ENV{REGATHER_LDAP_SYNC_CONTROL_NAME})
   if !exists $ENV{REGATHER_LDAP_SYNC_CONTROL_NAME};
 
-my $proj = $_opt{testmode}
-	 ? 'TEST'
-	 : ( $ENV{REGATHER_LDAP_OBJ_ATTR_grayAssociatedProject} // $_opt{defaultproj} );
+open my $fh, '<', \$ENV{REGATHER_LDAP_OBJ_LDIF}
+  || do { logg (LOG_ERR, "Cannot open scalar: $!"); return; };
+my $ldif = Net::LDAP::LDIF->new($fh, 'r');
+my $entry = $ldif->read_entry;
+
+$ENV{REGATHER_LDAP_OBJ_ATTR_grayHostName} = $entry->get_value('grayHostName');
+$ENV{REGATHER_LDAP_OBJ_ATTR_cn} = $entry->get_value('cn');
+my $proj_env = $_opt{testmode}
+    ? ['TEST']
+    : ( $entry->get_value('grayAssociatedProject', asref => 1) // [$_opt{defaultproj}] );
+
+my @projs = map { (split /:/, $_, 2)[0] } @$proj_env;
+logg (LOG_INFO, sprintf("projects afected: %s", np(@projs, caller_info => 0)));
 
 my $m;
 my $ldap = Net::LDAP->new( $_opt{host}, async => 1, debug => 0 )
@@ -97,109 +113,115 @@ my $ldap = Net::LDAP->new( $_opt{host}, async => 1, debug => 0 )
 
 try {
   $m = $ldap->
-    start_tls( # verify     => 'require',
+    start_tls(			# verify     => 'require',
 	      cafile     => $_opt{ca},
 	      checkcrl   => 0, );
-  logg (3, 'ERROR: Net::LDAP start_tls: ' . $m->error_desc)
+  logg (LOG_ERR, 'ERROR: Net::LDAP start_tls: ' . $m->error_desc)
     if $m->is_error;
-} catch {
-  logg (3, "ERROR: Net::LDAP start_tls caught message: $_");
-};
+}
+catch {
+  logg (LOG_ERR, "ERROR: Net::LDAP start_tls caught message: $_");
+}
+;
 
 $m = $ldap->bind($_opt{user}, password => $_opt{password}, version => 3);
 if ( $m->is_error ) {
-  logg (3, sprintf("ERROR: Net::LDAP->bind: code: %s; mesg: %s; desc: %s",
+  logg (LOG_ERR, sprintf("ERROR: Net::LDAP->bind: code: %s; mesg: %s; desc: %s",
 		   $m->code, $m->error_name, $m->error_desc));
   exit 1;
 }
 
-my $dn = proj_dn($proj);
-my $srch_proj = $ldap->
-  search( base => $dn, scope => 'base',
-	  filter => '(objectClass=*)', attrs => ['1.1'] );
+foreach my $proj (@projs) {
 
-if ( $srch_proj->code == LDAP_SUCCESS ) {
-  ###########################################################
-  #        target ou=PROJECT exists, we can proceed         #
-  ###########################################################
+  my $dn = proj_dn($proj);
+  my $srch_proj = $ldap->
+    search( base => $dn, scope => 'base',
+	    filter => '(objectClass=*)', attrs => ['1.1'] );
 
-  $dn = sprintf("ou=hosts,%s", $dn);
-  my $srch_hosts =
-    $ldap->search(base => $dn, scope => 'base', filter => '(objectClass=*)');
+  if ( $srch_proj->code == LDAP_SUCCESS ) {
+    ###########################################################
+    #        target ou=PROJECT exists, we can proceed         #
+    ###########################################################
 
-  if ( $srch_hosts->code == LDAP_SUCCESS ) {
-    # ou=HOSTS exists, we proceed
+    $dn = sprintf("ou=hosts,%s", $dn);
+    my $srch_hosts =
+      $ldap->search(base => $dn, scope => 'base', filter => '(objectClass=*)');
 
-    my $cmp = $ldap->
-      compare( $dn, attr  => 'host',
-	       value => $ENV{REGATHER_LDAP_OBJ_ATTR_grayHostName} );
+    if ( $srch_hosts->code == LDAP_SUCCESS ) {
+      # ou=HOSTS exists, we proceed
 
-    if (
-	( $cmp->code == LDAP_COMPARE_FALSE
-	  || $cmp->code == LDAP_NO_SUCH_ATTRIBUTE )
-	&& ( $ENV{REGATHER_LDAP_SYNC_CONTROL_CODE} == LDAP_SYNC_ADD
-	     || $ENV{REGATHER_LDAP_SYNC_CONTROL_CODE} == LDAP_SYNC_MODIFY )
-       ) {
-      ####################################################
-      # ADD grayHostName TO ATTRIBUTE host VALUES        #
-      ####################################################
-      logg (5,
-	    sprintf("%s doesn't have attribute host or attribute doesn't have value %s, add it.",
-		    $dn, $ENV{REGATHER_LDAP_OBJ_ATTR_grayHostName}));
+      my $cmp = $ldap->
+	compare( $dn, attr  => 'host',
+		 value => $ENV{REGATHER_LDAP_OBJ_ATTR_grayHostName} );
 
-      add_host($ldap, $dn, $ENV{REGATHER_LDAP_OBJ_ATTR_grayHostName});
+      if (
+	  ( $cmp->code == LDAP_COMPARE_FALSE
+	    || $cmp->code == LDAP_NO_SUCH_ATTRIBUTE )
+	  && ( $ENV{REGATHER_LDAP_SYNC_CONTROL_CODE} == LDAP_SYNC_ADD
+	       || $ENV{REGATHER_LDAP_SYNC_CONTROL_CODE} == LDAP_SYNC_MODIFY )
+	 ) {
+	####################################################
+	# ADD grayHostName TO ATTRIBUTE host VALUES        #
+	####################################################
+	logg (LOG_NOTICE,
+	      sprintf("%s doesn't have attribute host or attribute doesn't have value %s, add it.",
+		      $dn, $ENV{REGATHER_LDAP_OBJ_ATTR_grayHostName}));
 
-    } elsif (
-	     $cmp->code == LDAP_COMPARE_TRUE
-	     && $ENV{REGATHER_LDAP_SYNC_CONTROL_CODE} == LDAP_SYNC_DELETE
-	    ) {
-      ####################################################
-      # DELETE grayHostName TO ATTRIBUTE host VALUES     #
-      ####################################################
-      logg (5,
-	    sprintf("%s has %s, delete it.",
-		    $dn, $ENV{REGATHER_LDAP_OBJ_ATTR_grayHostName}));
+	add_host($ldap, $dn, $ENV{REGATHER_LDAP_OBJ_ATTR_grayHostName});
 
-      del_host($ldap, $dn, $ENV{REGATHER_LDAP_OBJ_ATTR_grayHostName});
+      } elsif (
+	       $cmp->code == LDAP_COMPARE_TRUE
+	       && $ENV{REGATHER_LDAP_SYNC_CONTROL_CODE} == LDAP_SYNC_DELETE
+	      ) {
+	####################################################
+	# DELETE grayHostName TO ATTRIBUTE host VALUES     #
+	####################################################
+	logg (LOG_NOTICE,
+	      sprintf("%s has %s, delete it.",
+		      $dn, $ENV{REGATHER_LDAP_OBJ_ATTR_grayHostName}));
 
-    } elsif ( $cmp->code == LDAP_COMPARE_TRUE ) {
-      ##########################################################
-      # DO NOTHING: ATTRIBUTE host CONTAINS grayHostName VALUE #
-      ##########################################################
+	del_host($ldap, $dn, $ENV{REGATHER_LDAP_OBJ_ATTR_grayHostName});
 
-      logg (5, sprintf("%s has %s, do nothing",
-		       $dn, $ENV{REGATHER_LDAP_OBJ_ATTR_grayHostName}));
+      } elsif ( $cmp->code == LDAP_COMPARE_TRUE ) {
+	##########################################################
+	# DO NOTHING: ATTRIBUTE host CONTAINS grayHostName VALUE #
+	##########################################################
 
+	logg (LOG_NOTICE, sprintf("%s has %s, do nothing",
+			 $dn, $ENV{REGATHER_LDAP_OBJ_ATTR_grayHostName}));
+
+      } else {
+	logg (LOG_DEBUG, sprintf("ldap->compare returned: %s", $cmp->code));
+      }
+
+    } elsif ( $srch_hosts->code == LDAP_NO_SUCH_OBJECT ) {
+      #################################################################
+      # ou=HOSTS doesn't exist, create it with attr host=grayHostName #
+      #################################################################
+      logg (LOG_NOTICE,
+	    sprintf("project %s doesn't have ou=hosts, add it with host=%s",
+		    $proj, $ENV{REGATHER_LDAP_OBJ_ATTR_grayHostName}));
+
+      create_hosts($ldap, $proj);
     } else {
-      logg (7, sprintf("ldap->compare returned: %s", $cmp->code));
+      logg (LOG_ERR, sprintf("\nERROR:\n%s\n\n", $srch_hosts->error))
+	if $srch_hosts->is_error;
     }
 
-  } elsif ( $srch_hosts->code == LDAP_NO_SUCH_OBJECT ) {
-    #################################################################
-    # ou=HOSTS doesn't exist, create it with attr host=grayHostName #
-    #################################################################
-    logg (5,
-	  sprintf("project %s doesn't have ou=hosts, add it with host=%s",
-		  $proj, $ENV{REGATHER_LDAP_OBJ_ATTR_grayHostName}));
+  } elsif ( $srch_proj->code == LDAP_NO_SUCH_OBJECT ) {
+    ##########################################################
+    #    ou=MACHINES has attr grayAssociatedProject but      #
+    #    there is no target ou=PROJECT yet, so, create it    #
+    ##########################################################
+    logg (LOG_NOTICE, sprintf("project %s doesn't exist, create it. ", $proj));
 
+    create_proj($ldap, $proj);
     create_hosts($ldap, $proj);
-  } else {
-    logg (3, sprintf("\nERROR:\n%s\n\n", $srch_hosts->error))
-      if $srch_hosts->is_error;
   }
 
-} elsif ( $srch_proj->code == LDAP_NO_SUCH_OBJECT ) {
-  ##########################################################
-  #    ou=MACHINES has attr grayAssociatedProject but      #
-  #    there is no target ou=PROJECT yet, so, create it    #
-  ##########################################################
-  logg (5, sprintf("project %s doesn't exist, create it. ", $proj));
+  logg (LOG_DEBUG, sprintf("\n%s\n\n%s", '- * 'x20, np(%ENV, caller_info => 0)));
 
-  create_proj($ldap, $proj);
-  create_hosts($ldap, $proj);
 }
-
-logg (7, sprintf("\n%s\n\n%s", '- * 'x20, np(%ENV)));
 
 ###########################################################
 
@@ -214,7 +236,14 @@ logg (7, sprintf("\n%s\n\n%s", '- * 'x20, np(%ENV)));
 # LOG_DEBUG   7 debug-level messages
 sub logg {
   my ($priority, $msg) = @_;
-  print "$msg" if $priority <= $_opt{debug};
+  my @f = qw( LOG_EMERG LOG_ALERT LOG_CRIT LOG_ERR LOG_WARNING LOG_NOTICE LOG_INFO LOG_DEBUG);
+  if ( $priority <= $_opt{debug} ) {
+    $msg = sprintf("%s: %s", $f[$priority], $msg);
+    p(
+      $msg,
+      caller_message => sprintf("%s:%04d:", $f[$priority], (caller)[2])
+     );
+  }
 }
 
 sub mandatory_checks {
@@ -227,7 +256,7 @@ sub mandatory_checks {
     } @$mandatory;
 
   if (@miss) {
-    logg (3, "\nERROR: mandatory $label missing: $_\n") for @miss;
+    logg (LOG_ERR, "\nERROR: mandatory $label missing: $_\n") for @miss;
     exit 1;
   }
 }
@@ -236,10 +265,10 @@ sub const_val_from_name {
   my $const_name = shift;
   if (my $constant_sub = Net::LDAP::Constant->can($const_name)) {
     my $value = $constant_sub->();
-    logg (7, "The value of $const_name is: $value\n");
+    logg (LOG_DEBUG, "The value of $const_name is: $value\n");
     return $value;
   } else {
-    logg (3, "ERROR: '$const_name' is not a valid constant.\n");
+    logg (LOG_ERR, "ERROR: '$const_name' is not a valid constant.\n");
   }
 }
 
@@ -257,8 +286,14 @@ sub create_proj {
 		   description => 'project ' . $proj,
 		   cn => $proj,
 		  ];
+
+  if ($_opt{dryrun}) {
+      logg (LOG_ERR, sprintf("DRY-RUN: create_proj() DN: %s\nARGS: %s\n", $proj_dn, np($proj_args, caller_info => 0)));
+      return;
+  }
+
   my $result = $ldap->add ( $proj_dn, attrs => [ @$proj_args ] );
-  logg (3, sprintf(" ERROR in create_proj(): %s", $result->error_desc))
+  logg (LOG_ERR, sprintf(" ERROR in create_proj(): %s", $result->error_desc))
     if $result->is_error;
 }
 
@@ -268,26 +303,46 @@ sub create_hosts {
   my $hosts_args =
     [
      objectClass => [ 'top', 'organizationalUnit', 'hostObject' ],
-     description => $proj . ' related hosts/servers/devicees',
+     description => $proj . ' related hosts/servers/devicees', # Note: 'devicees' typo in original
      host => $ENV{REGATHER_LDAP_OBJ_ATTR_grayHostName},
      ou => 'hosts',
     ];
+
+  if ($_opt{dryrun}) {
+      logg (LOG_ERR, sprintf("DRY-RUN: create_hosts() DN: %s\nARGS: %s\n", $hosts_dn, np($hosts_args)));
+      return;
+  }
+
   my $result = $ldap->add ( $hosts_dn, attrs => [ @$hosts_args ] );
-  logg (3, sprintf(" ERROR in create_hosts(): %s", $result->error_desc))
+  logg (LOG_ERR, sprintf(" ERROR in create_hosts(): %s", $result->error_desc))
     if $result->is_error;
 }
 
 sub add_host {
   my ($ldap, $dn, $host) = @_;
-  my $result = $ldap->modify( $dn, add => { host => $host } );
-  logg (3, sprintf(" ERROR in add_host(): %s", $result->error_desc))
+  my $args = { host => $host };
+
+  if ($_opt{dryrun}) {
+      logg (LOG_ERR, sprintf("DRY-RUN: add_host() DN: %s\nADD ARGS: %s\n", $dn, np($args, caller_info => 0)));
+      return;
+  }
+
+  my $result = $ldap->modify( $dn, add => $args );
+  logg (LOG_ERR, sprintf(" ERROR in add_host(): %s", $result->error_desc))
     if $result->is_error;
 }
 
 sub del_host {
   my ($ldap, $dn, $host) = @_;
-  my $result = $ldap->modify( $dn, delete => { host => $host } );
-  logg (3, sprintf(" ERROR in del_host(): %s", $result->error_desc))
+  my $args = { host => $host };
+
+  if ($_opt{dryrun}) {
+      logg (LOG_ERR, sprintf("DRY-RUN: del_host() DN: %s\nDELETE ARGS: %s\n", $dn, np($args, caller_info => 0)));
+      return;
+  }
+
+  my $result = $ldap->modify( $dn, delete => $args );
+  logg (LOG_ERR, sprintf(" ERROR in del_host(): %s", $result->error_desc))
     if $result->is_error;
 }
 
@@ -343,6 +398,11 @@ Set or override an environment variable for this run. Repeatable. Lets
 you invoke the script standalone (e.g. for testing) without relying on
 the calling process to export C<REGATHER_*> variables.
 
+=item B<-n>, B<--dry-run>
+
+Print LDAP dn and args of create_proj, create_hosts, add_host and del_host
+functions instead of performing LDAP manipulations.
+
 =item B<-t>, B<--test-mode>
 
 Force the target project to C<TEST>, regardless of
@@ -378,18 +438,9 @@ Human-readable sync action name. Used for logging only. Required.
 Sync action code: C<1>=ADD, C<2>=DELETE, C<3>=MODIFY (matches
 C<Net::LDAP::Constant>'s C<LDAP_SYNC_*> values). Required.
 
-=item C<REGATHER_LDAP_OBJ_ATTR_grayHostName>
+=item C<REGATHER_LDAP_OBJ_LDIF>
 
-Hostname to add/remove. Required.
-
-=item C<REGATHER_LDAP_OBJ_ATTR_cn>
-
-Object cn, used for log messages. Required.
-
-=item C<REGATHER_LDAP_OBJ_ATTR_grayAssociatedProject>
-
-Project the host belongs to. Optional - falls back to
-B<--default-project> if unset.
+Machine object LDIF. Required.
 
 =back
 
@@ -421,15 +472,14 @@ from C<LOG_ERR> shown by default with no B<-d> at all:
 
 =head1 EXAMPLE
 
-    regather-ldap-sync.pl -t -d \
+    regather-ldap-sync.pl \
 	-e REGATHER_LDAP_SYNC_CONTROL_NAME=LDAP_SYNC_ADD \
 	-e REGATHER_LDAP_SYNC_CONTROL_CODE=1 \
-	-e REGATHER_LDAP_OBJ_ATTR_grayHostName=TEST123.foo.bar \
-	-e REGATHER_LDAP_OBJ_ATTR_cn=foo.bar \
-	-e REGATHER_LDAP_OBJ_ATTR_grayAssociatedProject=TEST \
+	-e REGATHER_LDAP_OBJ_LDIF="..." \
 	-H ldap.foo.bar \
 	-u uid=***,ou=People,dc=foo,dc=bar \
-	-p ***
+	-p *** \
+	-t -ddd
 
 =head1 EXIT STATUS
 

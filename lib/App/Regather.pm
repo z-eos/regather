@@ -14,7 +14,7 @@ use IPC::Open2;
 use List::Util   qw(uniqstr);
 
 use Net::LDAP;
-use Net::LDAP::LDIF;
+use Net::LDAP::Entry;
 use Net::LDAP::Constant qw(
 			    LDAP_CONNECT_ERROR
 			    LDAP_LOCAL_ERROR
@@ -42,7 +42,7 @@ use App::Regather::Plugin;
 use constant SYNST => [ qw( LDAP_SYNC_PRESENT LDAP_SYNC_ADD LDAP_SYNC_MODIFY LDAP_SYNC_DELETE ) ];
 
 # my @DAEMONARGS = ($0, @ARGV);
-our $VERSION   = '0.87.1';
+our $VERSION   = '0.87.2';
 
 sub new {
   my $class = shift;
@@ -410,6 +410,34 @@ sub daemonize {
   $self->l->cc( pr => 'info', fm => "%s:%s: %s v.%s is started.", ls => [ __FILE__,__LINE__, $self->progname, $VERSION ] );
 }
 
+##########################################################################
+# rebuild a deleted entry from the reqOld values of its accesslog record #
+#                                                                        #
+# each value is "attribute: value"; the value is kept as is, line breaks #
+# included, except for attributes with option ;binary, whose value is    #
+# replaced with the string "stub"                                        #
+##########################################################################
+sub entry_from_reqOld {
+  my ( $self, $dn, $reqold ) = @_;
+
+  my $entry = Net::LDAP::Entry->new( $dn );
+  foreach ( @{$reqold} ) {
+    if ( /\A([^:\s]+): (.*)\z/s ) {
+      my ( $attr, $value ) = ( $1, $2 );
+      $value = 'stub' if $attr =~ /;binary\z/i;
+      $entry->add( $attr => $value );
+    } else {
+      $self->l->cc( pr => 'warning', fm => "%s:%s: %s: reqOld value without \"attribute: \" is skipped",
+		    ls => [ __FILE__,__LINE__, $dn ] );
+    }
+  }
+  return $entry;
+}
+
+#
+## ===================================================================
+#
+
 sub ldap_search_callback {
   my ( $self, $msg, $obj ) = @_;
 
@@ -417,7 +445,7 @@ sub ldap_search_callback {
   my @controls = $msg->control;
   my $syncstate = scalar @controls ? $controls[0] : undef;
 
-  my ( $s, $st, $mesg, $entry, @entries, $ldif, $map,
+  my ( $s, $st, $mesg, $entry, @entries, $map,
        $out_file_pfx_old,
        $tmp_debug_msg,
        $rdn, $rdn_old, $rdn_re,
@@ -488,24 +516,7 @@ sub ldap_search_callback {
 	    # with option/s logops, logold, in which case there is no attribute reqOld                #
 	    ############################################################################################
 	    if ( $entry->exists('reqOld') ) {
-	      my $reqold = 'dn: ' . $obj->dn;
-	      foreach ( @{$entry->get_value('reqOld', asref => 1)} ) {
-		s/^(.*;binary:) .*$/$1: c3R1Yg==/agis;
-		$reqold .= "\n" . $_;
-	      }
-	      my ( $file, @err );
-	      open( $file, "<", \$reqold) ||
-		$self->l->cc( pr => 'err',
-			      fm => "%s:%s: Cannot open data from variable to read ldif: %s",
-			      ls => [ __FILE__,__LINE__, $! ] );
-	      $ldif = Net::LDAP::LDIF->new( $file, "r", onerror => 'warn' );
-	      while ( not $ldif->eof ) {
-		$entry = $ldif->read_entry;
-		$self->l->cc( pr => 'err', fm => "%s:%s: Reading LDIF error: %s",
-			      ls => [ __FILE__,__LINE__, $ldif->error ] ) if $ldif->error;
-	      }
-	      $obj = $entry;
-	      $ldif->done;
+	      $obj = $self->entry_from_reqOld( $obj->dn, $entry->get_value('reqOld', asref => 1) );
 	    } else {
 	      $self->l->cc( pr => 'warning', fm => "%s:%s: %s doesn't have attribute reqOld, so, there is no way to reconstruct the deleted object",
 			    ls => [ __FILE__,__LINE__, $entry->get_value('reqDN') ] );
